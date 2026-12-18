@@ -1,0 +1,27 @@
+{
+  "@type": "User",
+  "name": "trashmail-service",
+  "domainId": "__SERVICE_DOMAIN_ID__",
+  "description": "Trashmail cleanup and mailbox reader (service account)",
+  "credentials": {
+    "0": {
+      "@type": "Password",
+      "secret": "__SERVICE_PASSWORD__"
+    }
+  },
+  "aliases": {},
+  "memberGroupIds": {},
+  "roles": {
+    "@type": "Custom",
+    "roleIds": {
+      "__ROLE_ID__": true
+    }
+  },
+  "permissions": {
+    "@type": "Inherit"
+  },
+  "quotas": {},
+  "encryptionAtRest": {
+    "@type": "Disabled"
+  }
+}

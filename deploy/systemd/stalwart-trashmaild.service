@@ -1,0 +1,36 @@
+[Unit]
+Description=Stalwart Trashmail disposable e-mail service (JMAP + SQL directory)
+Documentation=https://github.com/devilAPI/stalwart-trashmaild#readme
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stalwart-trashmaild
+Group=stalwart-trashmaild
+ExecStart=/opt/stalwart-trashmaild/stalwart-trashmaild --config /etc/stalwart-trashmaild/config.toml
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+Environment=RUST_LOG=stalwart_trashmaild=info,tower_http=info
+
+# Hardening: the service only needs outbound network access to Stalwart and the database.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

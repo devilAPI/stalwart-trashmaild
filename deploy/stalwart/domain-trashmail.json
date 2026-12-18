@@ -1,0 +1,21 @@
+{
+  "name": "trashmail.example.com",
+  "aliases": {},
+  "isEnabled": true,
+  "description": "Disposable addresses served by stalwart-trashmaild",
+  "certificateManagement": {
+    "@type": "Manual"
+  },
+  "dkimManagement": {
+    "@type": "Manual"
+  },
+  "dnsManagement": {
+    "@type": "Manual"
+  },
+  "subAddressing": {
+    "@type": "Disabled"
+  },
+  "allowRelaying": false,
+  "catchAllAddress": null,
+  "allowScimProvisioning": false
+}

@@ -1,0 +1,23 @@
+{
+  "@type": "Sql",
+  "description": "Trashmail disposable addresses + mirrored local accounts (read-only)",
+  "store": {
+    "@type": "MySql",
+    "host": "__DB_HOST__",
+    "port": 3306,
+    "database": "__DB_NAME__",
+    "authUsername": "__DB_RO_USER__",
+    "authSecret": {
+      "@type": "Value",
+      "secret": "__DB_RO_PASSWORD__"
+    }
+  },
+  "columnEmail": "name",
+  "columnSecret": "secret",
+  "columnClass": "type",
+  "columnDescription": "description",
+  "queryLogin": "SELECT email AS name, secret AS secret, description AS description, type AS type FROM directory_accounts WHERE email = ? AND active = 1",
+  "queryRecipient": "WITH p AS (SELECT ? AS address) SELECT a.email AS name, a.secret AS secret, a.description AS description, a.type AS type FROM p JOIN directory_accounts a ON a.active = 1 WHERE a.email = p.address OR EXISTS (SELECT 1 FROM directory_aliases al WHERE al.alias = p.address AND al.account_email = a.email) UNION ALL SELECT d.address AS name, '' AS secret, 'Disposable trashmail address' AS description, 'individual' AS type FROM p JOIN disposable_addresses d ON d.address = p.address WHERE d.cleaned_up = 0 AND d.expires_at > UTC_TIMESTAMP(6) LIMIT 1",
+  "queryEmailAliases": "SELECT alias AS address FROM directory_aliases WHERE account_email = ?",
+  "queryMemberOf": null
+}

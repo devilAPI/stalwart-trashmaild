@@ -1,0 +1,65 @@
+# stalwart-trashmaild configuration
+# Installed as /etc/stalwart-trashmaild/config.toml (root:stalwart-trashmaild, mode 0640).
+# Template only - `install.py` fills in real values at install time.
+# Every value can also be overridden with environment variables (see docs/INSTALL.md).
+
+# Address and port the Rust service listens on. Put a TLS reverse proxy in front of it.
+bind = "127.0.0.1:8080"
+
+# MariaDB / MySQL connection used by the Rust service (read/write user).
+database_url = "mysql://trashmail_app:CHANGE_ME@127.0.0.1:3306/trashmail"
+
+# Domains users can generate addresses for. When more than one domain is listed, the
+# web UI shows a domain dropdown and the API accepts a "domain" field in POST bodies.
+domains = ["trashmail.example.com", "trashmail.example.org"]
+default_domain = "trashmail.example.com"
+
+[ttl]
+# The web UI builds its lifetime dropdown from min, max and step:
+#   min, min+step, min+2*step, ..., max
+min_minutes = 5
+max_minutes = 60
+step_minutes = 5
+default_minutes = 10
+# When true, users may tick "I'd like to enter my own lifetime" and enter any whole
+# number of minutes between min_minutes and max_minutes.
+allow_custom = true
+
+[prefix]
+# When true, users may choose their own local part, e.g. "my-tag@trashmail.example.com".
+# When false, every address gets a random 16-character prefix.
+allow_custom = true
+min_length = 3
+max_length = 24
+# Lowercase letters, digits, dots, hyphens and underscores are allowed; a prefix must
+# start and end with a letter or digit, and must not contain consecutive dots.
+reserved = [
+  "abuse", "admin", "administrator", "hostmaster", "noreply", "no-reply",
+  "postmaster", "root", "security", "webmaster",
+]
+
+[stalwart]
+# JMAP base URL of your Stalwart server (v0.16.x).
+url = "https://mail.example.com/jmap/"
+# Optional Host header override, needed when `url` uses an IP address or another hostname.
+host_header = ""
+# Set to true only for a self-signed certificate on a private network.
+tls_insecure = false
+# Dedicated service account created by deploy/stalwart/provision-stalwart.py
+user = "trashmail-service@example.com"
+password = "CHANGE_ME"
+
+[limits]
+# Upper bound of simultaneously active addresses (protects the unauthenticated
+# /address/generate endpoint from filling the database).
+max_active_addresses = 5000
+
+[cleanup]
+# How often the background cleanup job looks for expired addresses.
+interval_secs = 60
+# Maximum number of expired addresses processed per run.
+batch_size = 50
+# Failed cleanup attempts are retried with exponential backoff:
+# base, 2*base, 4*base, ... capped at max.
+retry_base_secs = 5
+retry_max_secs = 300

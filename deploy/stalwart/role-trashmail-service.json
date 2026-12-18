@@ -1,0 +1,16 @@
+{
+  "description": "Trashmail Service (Cleanup + Reader)",
+  "roleIds": {},
+  "enabledPermissions": {
+    "authenticate": true,
+    "sysAccountGet": true,
+    "sysAccountQuery": true,
+    "sysAccountDestroy": true,
+    "impersonate": true,
+    "jmapMailboxGet": true,
+    "jmapMailboxQuery": true,
+    "jmapEmailGet": true,
+    "jmapEmailQuery": true
+  },
+  "disabledPermissions": {}
+}

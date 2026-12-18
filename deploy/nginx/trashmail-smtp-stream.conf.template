@@ -1,0 +1,19 @@
+# Optional nginx stream relay for the IPv6 / implicit-MX delivery path.
+#
+# Only needed when your trashmail hostname resolves to this nginx and has no explicit MX
+# record that points directly at Stalwart. It forwards SMTP on port 25 to Stalwart.
+#
+# Requirements:
+#   * nginx stream module (e.g. package libnginx-mod-stream on Debian/Ubuntu)
+#   * in the main context of /etc/nginx/nginx.conf:
+#         stream { include /etc/nginx/stream-enabled/*.conf; }
+#
+# Replace __STALWART_SMTP__ with host:port, e.g. 10.0.0.10:25.
+
+server {
+    listen 25;
+    listen [::]:25;
+    proxy_pass __STALWART_SMTP__;
+    proxy_connect_timeout 5s;
+    proxy_timeout 5m;
+}
