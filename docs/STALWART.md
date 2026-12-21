@@ -38,7 +38,7 @@ account id from `GET /jmap/session`.
 ```json
 {
   "description": "Trashmail Service (Cleanup + Reader)",
-  "roleIds": {},
+  "roleIds": { "<default-user-role-id>": true },
   "enabledPermissions": {
     "authenticate": true,
     "sysAccountGet": true,
@@ -48,16 +48,31 @@ account id from `GET /jmap/session`.
     "jmapMailboxGet": true,
     "jmapMailboxQuery": true,
     "jmapEmailGet": true,
-    "jmapEmailQuery": true
+    "jmapEmailQuery": true,
+    "jmapBlobGet": true,
+    "fetchAnyBlob": true,
+    "taskStoreMaintenance": true,
+    "sysTaskCreate": true,
+    "sysTaskGet": true,
+    "sysTaskQuery": true,
+    "sysQueuedMessageGet": true,
+    "sysQueuedMessageQuery": true,
+    "sysQueuedMessageUpdate": true,
+    "sysQueuedMessageDestroy": true
   },
   "disabledPermissions": {}
 }
 ```
 
-- Cleanup needs `sysAccountGet`, `sysAccountQuery`, `sysAccountDestroy` and
-  `authenticate`.
+- Stalwart v1 requires a account destroyer to hold every permission of the target account.
+  Disposable accounts receive the default User role, so the service role inherits that role
+  (`roleIds`) in addition to its explicit permissions. The provisioning script discovers the
+  default User role id and merges it without removing other administrator-added permissions.
+- Cleanup needs `sysAccountGet`, `sysAccountQuery`, `sysAccountDestroy` and `authenticate`.
 - Reading a disposable mailbox via JMAP with its `accountId` needs `impersonate` plus the
-  four `jmap*` read permissions.
+  `jmap*` read permissions.
+- Strict cleanup additionally uses `taskStoreMaintenance`, `sysTaskCreate`, `jmapBlobGet`,
+  `fetchAnyBlob`, and the `sysQueuedMessage*` permissions for queue cleanup and verification.
 - Accounts are found by `x:Account/query` with `filter: {"name": "<local-part>"}` and the
   exact address is verified via `x:Account/get`. Therefore no `sysDomainQuery` /
   `sysDomainGet` permission is required.
@@ -225,3 +240,25 @@ SELECT COUNT(*) FROM `d` WHERE v LIKE '%$argon2%';
 For RocksDB, SQLite or PostgreSQL data stores, use Enterprise per-domain directories or
 migrate account hashes manually into `directory_accounts` before setting
 `Authentication.directoryId`.
+
+## 6. Strict cleanup flow
+
+The Rust cleanup does not rely on account deletion alone:
+
+1. Query all messages and collect BlobIds from `textBody`, `htmlBody`, `attachments` and
+   `bodyStructure`; decode each BlobId to its raw hash and purge shard.
+2. Persist `(address, blob_hash, shard)` in `cleanup_blobs` before destroying the account.
+3. Destroy the account with `x:Account/set` and wait until it is absent.
+4. Create `x:Task/set` objects of type `StoreMaintenance` with `maintenanceType =
+   "purgeBlob"` and the affected `shardIndex` values.
+5. Build superuser BlobIds for the captured hashes and poll `Blob/get` until every payload
+   is absent. A remaining payload or timeout is a failed cleanup and is retried.
+6. Hard-delete the address and `cleanup_blobs` rows transactionally. No tombstone is kept.
+
+Queued messages are handled similarly: recipients are checked again, single-recipient
+trashmail entries are destroyed, mixed entries are updated to preserve other recipients, and
+queue blob hashes enter the same purge/verification step.
+
+Stalwart's own file logs, MariaDB binary logs, backups and external caches are separate from
+this flow. They must have an appropriate retention/deletion policy for absolute
+untraceability; see `docs/TEST_PROTOCOL.md`.

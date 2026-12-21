@@ -305,6 +305,10 @@ An explicit MX record pointing directly at Stalwart is simpler and recommended.
 ## 6. Operations
 
 - **Logs:** `journalctl -u stalwart-trashmaild -f`; nginx logs in `/var/log/nginx/`.
+  Application cleanup logs contain counts rather than addresses. Stalwart's own file logs,
+  MariaDB binary logs and backups are separate stores: for absolute untraceability, configure
+  their retention/deletion explicitly; do not assume that hard-deleting database rows erases
+  those copies.
 - **Update:** `git pull`, `cargo test`, `cargo build --release --locked`, copy the binary
   to `/opt/stalwart-trashmaild/stalwart-trashmaild`, `systemctl restart
   stalwart-trashmaild`. Database migrations run automatically on startup.

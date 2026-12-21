@@ -46,6 +46,7 @@ pub struct Config {
     pub cleanup_batch_size: i64,
     pub cleanup_retry_base_secs: u64,
     pub cleanup_retry_max_secs: u64,
+    pub cleanup_purge_timeout_secs: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -104,6 +105,7 @@ struct FileCleanup {
     batch_size: Option<i64>,
     retry_base_secs: Option<u64>,
     retry_max_secs: Option<u64>,
+    purge_timeout_secs: Option<u64>,
 }
 
 fn env_opt(key: &str) -> Option<String> {
@@ -302,6 +304,7 @@ impl Config {
         let cleanup_batch_size = env_parse::<i64>("CLEANUP_BATCH_SIZE")?.or(file.cleanup.batch_size).unwrap_or(50);
         let cleanup_retry_base_secs = env_parse::<u64>("CLEANUP_RETRY_BASE_SECS")?.or(file.cleanup.retry_base_secs).unwrap_or(5);
         let cleanup_retry_max_secs = env_parse::<u64>("CLEANUP_RETRY_MAX_SECS")?.or(file.cleanup.retry_max_secs).unwrap_or(300);
+        let cleanup_purge_timeout_secs = env_parse::<u64>("CLEANUP_PURGE_TIMEOUT_SECS")?.or(file.cleanup.purge_timeout_secs).unwrap_or(60);
         if cleanup_interval_secs == 0 {
             bail!("cleanup interval must be at least 1 second");
         }
@@ -310,6 +313,9 @@ impl Config {
         }
         if cleanup_retry_base_secs == 0 || cleanup_retry_max_secs < cleanup_retry_base_secs {
             bail!("invalid cleanup retry configuration");
+        }
+        if cleanup_purge_timeout_secs == 0 {
+            bail!("cleanup purge timeout must be at least 1 second");
         }
 
         Ok(Self {
@@ -329,6 +335,7 @@ impl Config {
             cleanup_batch_size,
             cleanup_retry_base_secs,
             cleanup_retry_max_secs,
+            cleanup_purge_timeout_secs,
         })
     }
 
@@ -483,6 +490,7 @@ mod tests {
             cleanup_batch_size: 50,
             cleanup_retry_base_secs: 5,
             cleanup_retry_max_secs: 300,
+            cleanup_purge_timeout_secs: 60,
         }
     }
 

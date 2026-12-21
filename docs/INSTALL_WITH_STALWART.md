@@ -28,8 +28,12 @@ Community Edition, where the global directory changes (see next section).
 |---|---|
 | `authenticate` | Service account login. |
 | `sysAccountGet`, `sysAccountQuery`, `sysAccountDestroy` | Cleanup: find the disposable account and destroy it. |
+| Default User role inheritance | Required by Stalwart v1's rule that a destroyer holds every permission of the target account; provisioning discovers and merges this role. |
 | `impersonate` | Let the service read a disposable account's mailbox over JMAP using its `accountId`. |
 | `jmapMailboxGet`, `jmapMailboxQuery`, `jmapEmailGet`, `jmapEmailQuery` | Read mailbox/message data for the web UI. |
+| `taskStoreMaintenance`, `sysTaskCreate`, `sysTaskGet`, `sysTaskQuery` | Schedule and inspect targeted blob-purge tasks. |
+| `jmapBlobGet`, `fetchAnyBlob` | Verify that captured payload blobs are physically absent using superuser BlobIds. |
+| `sysQueuedMessageGet`, `sysQueuedMessageQuery`, `sysQueuedMessageUpdate`, `sysQueuedMessageDestroy` | Remove expired trashmail recipients from SMTP queue entries while preserving other recipients. |
 
 No domain-management permission is required at runtime.
 
@@ -297,7 +301,8 @@ Run `deploy/scripts/smoke-test.sh` with `BASE_URL`, `UI_USER`, `UI_PASS` and
    - SMTP replies `550` for the expired address,
    - API returns `410` for `/messages`,
    - `x:Account/query` in Stalwart no longer returns the account,
-   - `disposable_addresses` shows `cleaned_up = 1` and a `deleted_at` timestamp.
+   - `disposable_addresses` and `cleanup_blobs` rows are hard-deleted after account and
+     payload-absence verification; deleted addresses return `404` rather than a tombstone.
 
 ## 10. Rollback
 

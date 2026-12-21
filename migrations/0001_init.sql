@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS disposable_addresses (
     created_at DATETIME(6) NOT NULL,
     expires_at DATETIME(6) NOT NULL,
     cleaned_up TINYINT(1) NOT NULL DEFAULT 0,
+    mail_seen TINYINT(1) NOT NULL DEFAULT 0,
     cleanup_attempts INT UNSIGNED NOT NULL DEFAULT 0,
     last_cleanup_attempt_at DATETIME(6) NULL,
     next_cleanup_attempt_at DATETIME(6) NULL,
@@ -24,6 +25,14 @@ CREATE TABLE IF NOT EXISTS disposable_addresses (
 -- Read-only mirror of the pre-existing Stalwart internal accounts. Stalwart's
 -- Community edition only supports one global authentication directory, so the
 -- SQL directory must be able to resolve these accounts as well (see README).
+CREATE TABLE IF NOT EXISTS cleanup_blobs (
+    address VARCHAR(320) NOT NULL,
+    blob_hash CHAR(64) NOT NULL,
+    shard TINYINT UNSIGNED NOT NULL,
+    PRIMARY KEY (address, blob_hash),
+    KEY idx_cleanup_blobs_address (address)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS directory_accounts (
     email VARCHAR(320) NOT NULL,
     secret VARCHAR(512) NOT NULL DEFAULT '',

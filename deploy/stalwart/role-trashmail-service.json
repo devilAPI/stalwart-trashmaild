@@ -10,7 +10,17 @@
     "jmapMailboxGet": true,
     "jmapMailboxQuery": true,
     "jmapEmailGet": true,
-    "jmapEmailQuery": true
+    "jmapEmailQuery": true,
+    "jmapBlobGet": true,
+    "fetchAnyBlob": true,
+    "taskStoreMaintenance": true,
+    "sysTaskCreate": true,
+    "sysTaskGet": true,
+    "sysTaskQuery": true,
+    "sysQueuedMessageGet": true,
+    "sysQueuedMessageQuery": true,
+    "sysQueuedMessageUpdate": true,
+    "sysQueuedMessageDestroy": true
   },
   "disabledPermissions": {}
 }

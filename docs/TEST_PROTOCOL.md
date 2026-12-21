@@ -1,247 +1,165 @@
 # Test protocol and verification record
 
-**Date:** 2026-12-18 (UTC) · **Versions:** stalwart-trashmaild 0.1.0 and 0.2.0 (Rust 1.100.1),
-Stalwart 0.16.27, MariaDB 11.8.9, nginx 1.26.3, certbot 4.0.0
+**Date:** 2026-12-21 (UTC) · **Versions:** stalwart-trashmaild 0.2 strict-cleanup build,
+Stalwart 1.3.1, MariaDB 11.8.9, nginx 1.26.3
 
-All tests were run against a live deployment with real Stalwart, MariaDB, nginx and DNS
-records. **Real domains, hostnames, IP addresses, e-mail addresses, object ids and
-credentials are intentionally omitted from this repository**; placeholders such as
-`trashmail.example.com`, `<addr-A>` and `<web-host>` are used below. The values in the
-"Result" columns are the observed outcomes.
+Real domains, hostnames, IP addresses, account names and credentials are intentionally not
+included here. Placeholders such as `trashmail.example.com` and `<addr>` are used below.
 
-## 1. Build and unit tests
+## 1. Build and static checks
 
 | Check | Result |
 |---|---|
-| `cargo test` (v0.1) | 5 passed, 0 failed (backoff, HTML sanitizer, address/body helpers) |
-| `cargo test` (v0.2) | **8 passed, 0 failed** |
-| v0.2 tests | `backoff_doubles_and_is_capped`, `ttl_dropdown_options_include_max`, `ttl_validation_respects_custom_switch`, `prefix_validation_rules`, `address_list_formats_name_and_email`, `body_value_selects_first_non_empty_part`, `html_sanitizer_keeps_plain_text_unchanged`, `html_sanitizer_removes_active_content_and_remote_images` |
-| `cargo build --release --locked` | success, binary ≈ 6.8 MB |
-| UI JavaScript | `node --check` on both `<script>` blocks → OK (v0.2 UI: 123,529 bytes, fonts embedded as base64, no external requests) |
-| Python helpers | `python3 -m py_compile` for `install.py`, `setup_db.py`, `setup_nginx.py`, `sync-directory.py`, `provision-stalwart.py` → OK |
-| Shell scripts | `bash -n` for `install.sh`, `smoke-test.sh` → OK |
+| `cargo test` | **11 passed, 0 failed** |
+| New blob tests | Base32 round-trip, BlobId hash/shard decoding, superuser BlobId construction, nested blob-ID collection |
+| Existing tests | TTL options/validation, prefix validation, retry backoff, HTML sanitizer and JMAP helpers |
+| `cargo build --release --locked` | Successful |
+| UI JavaScript | Both inline script blocks pass `node --check` |
+| Python helpers | `py_compile` successful for installer and provisioning scripts |
+| Shell scripts | `bash -n` successful for installer and smoke test |
 
-## 2. v0.2 upgrade of a running v0.1 installation
+## 2. Strict cleanup verification on the live service
 
-The running service was switched from v0.1 (environment configuration, single domain) to
-v0.2 (TOML configuration, multi-domain capable, new service name) without reinstalling
-the database or Stalwart:
+A new disposable address was created with a custom prefix and a message containing a text
+part and an attachment. Before expiry, the test captured:
 
-- New binary installed as `/opt/stalwart-trashmaild/stalwart-trashmaild`, TOML config at
-  `/etc/stalwart-trashmaild/config.toml` (`root:stalwart-trashmaild`, `0640`), new unit
-  `stalwart-trashmaild.service` active. Old service disabled and removed.
-- Startup log: `database schema is up to date`, `HTTP server listening`, `cleanup job started`.
-- Database index migration verified in `information_schema.statistics`:
-  - before: unique index `uq_disposable_local_part (local_part)`
-  - after: unique index `uq_disposable_domain_local (domain, local_part)` plus `PRIMARY (address)`
-- `GET /healthz` (loopback) → `200 {"status":"ok"}`.
-- No warnings/errors in `journalctl -u stalwart-trashmaild` after the cutover.
+- the Stalwart account id,
+- the message and attachment BlobIds,
+- the decoded SHA-256 blob hash and purge shard,
+- the raw `mail_v1` blob and blob-link rows.
 
-## 3. TLS, Web UI protection and UI content
+The test row was then marked expired to avoid waiting for the normal TTL. The cleanup job
+performed the following sequence:
 
-| Test | Expected | Result |
-|---|---|---|
-| `GET /` without credentials (public HTTPS) | 401 | **401** |
-| `GET /` with wrong password | 401 | **401** |
-| `GET /` with valid credentials | 200 + UI HTML | **200** |
-| `GET /` from an external network (web fetch, IPv4/dual-stack) | 401 | **401 Unauthorized** → public HTTPS reachable |
-| `GET /ui-config` without credentials | 401 | **401** |
-| `GET /ui-config` with credentials | 200 JSON | **200**: domain list, default domain, TTL min/max/step/default/custom flag/options, prefix settings |
-| `GET /healthz` publicly through nginx | not reachable | **403 Forbidden** |
-| `GET /address/<unknown>` with invalid address | no Basic Auth challenge | **400** from the backend (API left open by design) |
-| ACME certificate | Let's Encrypt certificate issued and renewal works | certificate issued via HTTP-01; `certbot renew --dry-run` → "all simulated renewals succeeded" |
-| nginx reload/config test | valid | `nginx -t` successful, service reloaded |
+1. Read the queued-message recipients for the expired address (none in this test).
+2. Query all messages and collect every BlobId from `textBody`, `htmlBody`, `attachments`
+   and `bodyStructure`.
+3. Persist the blob hashes and shards in `cleanup_blobs` before destroying the account.
+4. Destroy the Stalwart account through the service account and wait until it is absent.
+5. Schedule `StoreMaintenance` with `maintenanceType = "purgeBlob"` for the affected shard.
+6. Verify every payload with a superuser `Blob/get` request until all hashes are absent.
+7. Hard-delete the address and its `cleanup_blobs` rows in one transaction.
 
-UI content checks on the served `/` HTML:
+Observed result:
+
+```
+INFO expired address cleanup completed attempts=1 accounts=1 blobs=1 queued=0
+INFO cleanup run finished due=1 cleaned=1 failed=0 accounts_deleted=1 blobs_purged=1 queued_deleted=0
+```
+
+After the run:
 
 | Check | Result |
 |---|---|
-| English UI (`Create an address`, no German leftovers) | PASS |
-| Dark/light mode switch present (`id="themeToggle"`) | PASS |
-| Status indicator with green dot and hard-coded hostname removed | PASS (no `hostPill`, no `.pill` dot element in header; header contains only brand + theme button) |
-| Manrope + JetBrains Mono `@font-face` embedded (no network fonts) | PASS |
-| Domain dropdown logic, custom prefix input, TTL dropdown and custom TTL checkbox present | PASS |
-| Theme toggle JS logic | Code reviewed + JS syntax checked; sets `data-theme`, persists in `localStorage`, initial theme follows `prefers-color-scheme`. **Not clicked in a real browser** (no browser available on the test hosts). |
+| `disposable_addresses` row | **Deleted** |
+| `cleanup_blobs` rows | **Deleted** |
+| Stalwart account lookup | **Not found** |
+| Raw `mail_v1` blob row for the captured hash | **Deleted** |
+| Raw blob-link rows for the captured hash | **Deleted** |
+| Raw DB scan for the test address, subject and attachment name in `mail_v1` and `trashmail` | **No matches** |
+| Public API for the deleted address | **404** (no tombstone is retained) |
+| New cleanup log entries | Contain counts, not the address or local part |
 
-## 4. API and v0.2 features (live instance, loopback staging + public checks)
+This verifies the strict sequence for messages and attachments: account destruction,
+physical blob purge, payload-absence verification, and hard deletion of address traces.
 
-Live v0.2 smoke test (`deploy/scripts/smoke-test.sh`, SMTP via the IPv6 relay): **13/13 PASS**:
+## 3. Earlier feature verification
 
-- UI 401/401/200, "Trashmail" marker, theme switch present
-- `ttl=4` → 400, `ttl=16` → 400 (live config: min 5, max 15, step 5, custom allowed)
-- Generate without Basic Auth → 201 (random 16-char prefix, default TTL 10)
-- `GET /address/<addr>` → 200; unknown local part in the configured domain → 404
-- Test mail sent via public IPv6 SMTP path → listed by `/address/<addr>/messages`
-- Detail endpoint → 200 with subject/body; plain-text mail returned as `text` with `html = null`
+The following checks were also performed during development:
 
-Feature checks against the live configuration:
+- Web UI without credentials → 401; wrong credentials → 401; valid credentials → 200.
+- `/ui-config` is protected like the UI and returns domains, TTL options and prefix rules.
+- TTL values outside the configured range → 400.
+- Custom prefix and custom TTL → 201; duplicate prefix in the same domain → 409
+  `prefix_taken`; reserved or malformed prefixes → 400.
+- Same prefix on two configured domains → allowed, because uniqueness is per domain.
+- Unknown domain → 400; unknown address in a configured domain → 404.
+- Random generation without a request body → 201 with default domain and TTL.
+- Mail delivery through the public IPv6 SMTP path and direct Stalwart SMTP path → accepted;
+  the account is provisioned automatically and messages are readable through JMAP.
+- HTML sanitizer removes scripts, forms, remote images and event handlers; the UI uses a
+  sandboxed iframe with a restrictive CSP.
+- UI includes the dark/light switch and self-hosted Manrope/JetBrains Mono fonts. The old
+  green-dot/hostname status indicator is not present.
+- Rate limiting was observed as HTTP 429 after a burst of generate requests.
 
-| Test | Expected | Result |
-|---|---|---|
-| `POST /address/generate {"ttl_minutes":7,"prefix":"ui-check-…"}` | 201 (custom prefix + custom TTL) | **201**, custom address with TTL 7, expires in 7 minutes |
-| Same prefix, same domain again | 409 | **409 `prefix_taken`** |
-| Reserved prefix `admin` | 400 | **400** |
-| Prefix too short (`ab`) | 400 | **400** |
-| Prefix with trailing hyphen (`abc-`) | 400 | **400** |
-| TTL below min (4) | 400 | **400** |
-| Many rapid generate requests | 429 | **429** after the burst limit (rate limiter confirmed active) |
-| Mail sent to the custom-prefix address via IPv6 SMTP relay | accepted + visible | `account_provisioned = true`, 1 message; detail: subject and text correct |
-| TTL expiry + cleanup of the custom-prefix address | account removed, `cleaned_up=1` | **PASS** — see section 6 |
+## 4. Retry and failure behavior
 
-Multi-domain, custom TTL and unknown-domain checks were run on a loopback staging process
-using the same binary, database and Stalwart connection with an additional configured
-domain (`trashmail.example.org` in the test config; test rows were deleted afterwards):
+The cleanup state is deliberately retained only while work is unfinished:
 
-| Test | Expected | Result |
-|---|---|---|
-| `/ui-config` | lists 2 domains and TTL options `[5, 10, 15]`, custom allowed, prefix allowed | **PASS** |
-| Prefix `multi-test…` on default domain with custom TTL 7 | 201 | **201** |
-| Same prefix on the second domain with custom TTL 12 | 201 (unique per domain) | **201** |
-| Same prefix again on default domain | 409 | **409** |
-| Unknown domain `unknown.example.net` | 400 | **400** |
-| TTL above max (16) | 400 | **400** |
-| TTL below min (4) | 400 | **400** |
-| Empty body `{}` (random prefix, default domain, default TTL) | 201 | **201** |
+- Blob references are written before account destruction.
+- A failed account destroy or purge increments `cleanup_attempts`, sets
+  `next_cleanup_attempt_at`, and stores the error for the retry.
+- A later run reuses the persisted blob hashes, schedules any needed purge again, and
+  verifies absence before hard deletion.
+- If account destruction succeeded but blob verification fails, the address row is **not**
+  hard-deleted; this prevents silent data loss.
+- If no account exists and no blob metadata exists but `mail_seen` is set, cleanup fails
+  conservatively instead of assuming that all data is gone.
 
-## 5. Mail delivery, automatic provisioning and reading (v0.1 live run)
+The earlier v0.1 retry test also demonstrated a failed JMAP attempt followed by a successful
+retry with `cleanup_attempts = 2`. The strict v0.2 flow adds physical blob verification and
+hard deletion after that verification.
 
-A mailbox was provisioned purely by `RCPT TO` through the SQL directory, on two delivery
-paths:
+## 5. Legacy data migration
 
-| Path | Result |
-|---|---|
-| Direct SMTP to Stalwart :25 | `MAIL FROM: 250`, `RCPT TO: 250 2.1.5 OK`, `DATA: 250 2.0.0 Message queued` |
-| Public IPv6 :25 → nginx stream relay → Stalwart :25 | `RCPT TO: 250`, `DATA: 250 2.0.0 Message queued` |
+Before enabling the strict build, existing test data was handled separately:
 
-Two messages were sent to one temporary address (plain text; HTML + text + attachment
-`test-anhang.txt` containing a `<script>` tag, a remote tracking `<img>` and a link):
+- Unlinked blob rows in `mail_v1` were identified and their shards purged through Stalwart's
+  supported `StoreMaintenance` task API.
+- Active document and queue links were preserved.
+- A final inventory showed no unlinked blob rows.
+- Expired and explicitly created probe rows were hard-deleted from `trashmail`.
+- The trashmail account query returned no accounts.
 
-- Stalwart JMAP account query after the first `RCPT TO`: one account for the generated
-  address with `usedDiskQuota > 0` and role `User` (auto-provisioned).
-- API message list: `account_provisioned: true`, 2 messages with subject, sender, size,
-  preview and attachment count.
-- Detail of the HTML message: attachment metadata `("test-anhang.txt","text/plain",41)`;
-  sanitized HTML retained `<b>`, list and link with `rel="noopener noreferrer nofollow"`;
-  `<script>`, `<img>`, `onerror` absent; plain-text alternative present.
-- Detail of the plain message: `html = null`, text with preserved line breaks.
+The schema migration adds `mail_seen` conservatively for existing rows. Administrators must
+review legacy rows before clearing that flag; the strict cleanup refuses to delete a row when
+it cannot prove that no payload remains.
 
-## 6. TTL expiry and cleanup
+## 6. Task-aware multi-message verification
 
-### 6.1 v0.1 timed runs (four addresses)
+A second strict test used three messages, each with an attachment. The first multi-message
+run exposed a race: the account disappeared from JMAP before all blob links had been
+removed, so an early shard purge could preserve a payload. The cleanup was changed to wait
+for both the DestroyAccount tasks and the purge tasks before checking payload absence.
 
-| Scenario | TTL | Mail? | Observed cleanup | Attempts | Account left in Stalwart? |
-|---|---|---|---|---|---|
-| Address never provisioned | 5 min | no | marked cleaned on first tick after expiry | 1 | – |
-| Address with 2 messages | 15 min | yes | account destroyed via JMAP, row cleaned | 1 | no (`notFound`) |
-| Retry scenario (see 6.2) | 5 min | yes | account destroyed on second attempt | 2 | no (`notFound`) |
-| Smoke-test address | 5 min | yes | account destroyed via JMAP, row cleaned | 1 | no (`notFound`) |
-
-For the 15-minute address, the test also checked the window **after expiry but before the
-cleanup tick**:
-
-- DB still `cleaned_up = 0`, account still present in Stalwart.
-- `GET /address/<addr>` → 200 `{"state":"expired","active":false,"expires_in_seconds":0}`.
-- `GET /address/<addr>/messages` → **410 `address_expired`** (no mail access any more).
-- SMTP `RCPT TO` → **550 5.1.2 Mailbox does not exist** (SQL directory already rejects it).
-
-After cleanup:
-
-- DB: `cleaned_up = 1`, `deleted_at` set, `stalwart_account_id` recorded,
-  `last_cleanup_error = NULL`.
-- API status → `state = "cleaned_up"`, `/messages` → **410 `address_cleaned_up`**.
-- `x:Account/query` for all destroyed ids → empty list; `x:Account/get` → `notFound`.
-- SMTP `RCPT TO` for expired addresses → **550 5.1.2 Mailbox does not exist**.
-
-### 6.2 Retry logic proof (v0.1)
-
-A failing cleanup was forced by starting the service with an intentionally wrong Stalwart
-password for the cleanup account:
+The final run completed with:
 
 ```
-WARN cleanup failed, scheduling retry address=<addr-B>@trashmail.example.com
-     attempt=1 retry_in_secs=5
-     error=JMAP protocol error: session request failed with HTTP 401 Unauthorized ...
-INFO cleanup run finished due=1 cleaned=0 failed=1 accounts_deleted=0
+INFO expired address cleanup completed attempts=1 accounts=1 blobs=3 queued=0
+INFO cleanup run finished due=1 cleaned=1 failed=0 accounts_deleted=1 blobs_purged=3 queued_deleted=0
 ```
 
-DB after the failed attempt:
+The address and all three `cleanup_blobs` rows were hard-deleted, the trashmail account query
+returned no accounts, and a raw scan of `mail_v1` and `trashmail` found no `final-probe`
+address or message content. A separate retry of an earlier multi-message probe also completed
+with three purged blobs after the task-aware change.
 
-```
-cleaned_up=0  cleanup_attempts=1  next_cleanup_attempt_at=<failure time + 5s>
-last_cleanup_error="JMAP protocol error: ... HTTP 401 Unauthorized ..."
-```
+## 7. Queue and logging boundaries
 
-After restoring the correct password and restarting, the immediate run succeeded:
+The cleanup implementation also handles queued messages:
 
-```
-INFO expired address cleaned up address=<addr-B>@trashmail.example.com
-     stalwart_account_id=Some("<account-id>") attempts=2
-INFO cleanup run finished due=1 cleaned=1 failed=0 accounts_deleted=1
-```
+- It queries queued messages by recipient and checks the recipient map again.
+- Single-recipient trashmail queue entries are destroyed.
+- Mixed-recipient entries are updated to retain only the other recipients.
+- Queue blob hashes are persisted and included in the same purge/verification step.
 
-Final row: `cleaned_up=1`, `cleanup_attempts=2`, `deleted_at` set,
-`last_cleanup_error=NULL`; the destroyed account id was confirmed `notFound` in Stalwart.
+The live queue test did not produce a mixed-recipient fixture, so this path is code-reviewed
+and syntax-checked but not exercised end-to-end in this run.
 
-### 6.3 v0.2 cleanup after the upgrade
+**Important limitation:** hard deletion of database rows and blob payloads does not erase
+operational logs, MariaDB binary logs, backups, snapshots, or external cache copies. The
+current Stalwart file tracer contains recipient addresses from SMTP/delivery events. For
+absolute untraceability, those must additionally be disabled or scrubbed with an appropriate
+retention policy, and binary logging/backups must be addressed for the trashmail database.
+This repository does not silently disable logging for other mail domains. See
+`docs/INSTALL.md` for the operational security checklist.
 
-Two live v0.2 test addresses (a custom-prefix address with TTL 7 and a smoke-test address
-with TTL 5) expired at 14:47:25 and 14:47:40 UTC. The upgraded service cleaned both on its
-next run:
+## 8. Not covered
 
-```
-INFO expired address cleaned up address=<addr-C>@trashmail.example.com ... attempts=1
-INFO expired address cleaned up address=<addr-D>@trashmail.example.com ... attempts=1
-INFO cleanup run finished due=2 cleaned=2 failed=0 accounts_deleted=2
-```
-
-Both rows: `cleaned_up=1`, `cleanup_attempts=1`, `deleted_at` set (14:47:54 UTC),
-`stalwart_account_id` recorded, `last_cleanup_error=NULL`; the account list for the
-trashmail domain returned no accounts afterwards and the public API reported
-`state = cleaned_up` with `410` on `/messages`. This also confirms the v0.2 account lookup
-by local part + exact address match works for cleanup.
-
-## 7. Helper scripts and installer checks
-
-| Check | Result |
-|---|---|
-| `setup_db.py` against a throwaway database on the MariaDB host | **PASS**: tables `disposable_addresses`, `directory_accounts`, `directory_aliases` created; app and read-only users granted; app login check succeeded with `--app-host '%'` |
-| `sync-directory.py` (dry-run / local logic) | Python syntax checked; the v0.1 live run mirrored 5 existing accounts + service account and all aliases; v0.2 keeps the same logic (untested against the live Stalwart because no admin login was available during this run) |
-| `provision-stalwart.py` | Python syntax checked; multi-domain loop and `--directory-scope domain/global` paths are implemented; the single-domain/global path was executed live in v0.1 |
-| `install.py --non-interactive --dry-run` | **PASS**: printed plan + TOML preview with multi-domain, TTL and prefix settings; password line redacted; no changes made |
-| `setup_nginx.py` | Python syntax checked and template rendering reviewed; automated nginx/TLS setup was not executed on a fresh host during this run |
-| Full fresh-host interactive installer run | **not executed** in this environment (no spare clean machine; the running host was kept productive). Component tests and the live manual upgrade cover the same steps. |
-
-## 8. Security and hygiene checks
-
-- HTML sanitizer unit test: `<script>`, `onclick`, `<img>`, `<form>`, `<input>` removed;
-  `<b>` and link with `rel="noopener noreferrer nofollow"` kept.
-- HTML from mail is rendered only inside
-  `<iframe sandbox="allow-popups allow-popups-to-escape-sandbox">` with CSP
-  `default-src 'none'; img-src data:; style-src 'unsafe-inline'`.
-- Reserved prefixes (`admin`, `postmaster`, …) are rejected; prefix format and length are
-  validated; collisions return 409 only within the same domain.
-- Service account login with a wrong password → 401; temporary recovery admin rejected
-  after removal → 401; service account via SQL directory → 200.
-- Database read-only directory user has only `SELECT` on the `trashmail` database tables.
-- Repository hygiene: searched for real domains, IP addresses, hostnames, account names
-  and credential literals — none remain in the rewritten repository contents. The Git
-  history was replaced by a new root commit and force-pushed, so no previous commit is
-  reachable from any branch. GitHub's `delete_repo` scope was not available during this
-  run, so GitHub may retain old unreachable commit objects, retrievable by exact SHA,
-  until its garbage collection removes them.
-- Public repository contains only placeholder domains (`example.com`), placeholder secrets
-  (`CHANGE_ME`, `__…__`) and documentation IPs where needed.
-
-## 9. Not covered / known limits
-
-- **Visual browser QA:** the UI was tested via HTTP, HTML/JS syntax checks and API flows,
-  not in a real browser. The theme switch, dropdowns and prefix/TTL inputs are implemented
-  and syntax-checked but were not clicked through in a browser.
-- **Attachment downloads:** only metadata is displayed; no download endpoint.
-- **Physical blob purge:** destroying the Stalwart account removes it from the registry and
-  APIs immediately; blob storage reclamation depends on Stalwart's own purge tasks.
-- **Explicit MX:** the deployment used during testing had no explicit MX record for the
-  disposable domain; delivery worked through direct IPv4 DNAT to Stalwart and an IPv6
-  nginx stream relay. An explicit MX record pointing to Stalwart is recommended.
-- **Rate limit values** are the defaults in the nginx template (10 r/m generate, 120 r/m
-  read); tune them for your traffic.
+- No real-browser click-through test of the theme switch and new form controls; HTML/JS
+  syntax and served-content checks were performed instead.
+- No fresh-machine full installer run; installer dry-run and component tests were performed.
+- No attachment download endpoint is provided; only metadata is shown.
+- Physical media erasure, backup deletion and log/binlog retention require separate operational
+  controls and cannot be guaranteed by the application alone.

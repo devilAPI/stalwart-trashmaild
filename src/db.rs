@@ -1,3 +1,4 @@
+use crate::blob::BlobRef;
 use anyhow::Result;
 use chrono::NaiveDateTime;
 use sqlx::mysql::{MySqlPool, MySqlRow};
@@ -14,6 +15,7 @@ pub async fn migrate(pool: &MySqlPool) -> Result<()> {
             created_at DATETIME(6) NOT NULL,
             expires_at DATETIME(6) NOT NULL,
             cleaned_up TINYINT(1) NOT NULL DEFAULT 0,
+            mail_seen TINYINT(1) NOT NULL DEFAULT 0,
             cleanup_attempts INT UNSIGNED NOT NULL DEFAULT 0,
             last_cleanup_attempt_at DATETIME(6) NULL,
             next_cleanup_attempt_at DATETIME(6) NULL,
@@ -24,6 +26,15 @@ pub async fn migrate(pool: &MySqlPool) -> Result<()> {
             UNIQUE KEY uq_disposable_domain_local (domain, local_part),
             KEY idx_disposable_cleanup_due (cleaned_up, expires_at, next_cleanup_attempt_at),
             KEY idx_disposable_expires (expires_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS cleanup_blobs (
+            address VARCHAR(320) NOT NULL,
+            blob_hash CHAR(64) NOT NULL,
+            shard TINYINT UNSIGNED NOT NULL,
+            PRIMARY KEY (address, blob_hash),
+            KEY idx_cleanup_blobs_address (address)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         "#,
         r#"
@@ -82,6 +93,26 @@ pub async fn migrate(pool: &MySqlPool) -> Result<()> {
         .execute(pool)
         .await?;
     }
+    let mail_seen_column: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+         WHERE table_schema = DATABASE() AND table_name = 'disposable_addresses' \
+           AND column_name = 'mail_seen'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if mail_seen_column == 0 {
+        sqlx::query(
+            "ALTER TABLE disposable_addresses \
+             ADD COLUMN mail_seen TINYINT(1) NOT NULL DEFAULT 0 AFTER cleaned_up",
+        )
+        .execute(pool)
+        .await?;
+        // Existing rows are conservatively marked as possibly provisioned. Administrators
+        // can clear this flag only after verifying that no account or blob remains.
+        sqlx::query("UPDATE disposable_addresses SET mail_seen = 1")
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }
 
@@ -94,6 +125,7 @@ pub struct DisposableAddress {
     pub created_at: NaiveDateTime,
     pub expires_at: NaiveDateTime,
     pub cleaned_up: bool,
+    pub mail_seen: bool,
     pub cleanup_attempts: u32,
     pub last_cleanup_attempt_at: Option<NaiveDateTime>,
     pub next_cleanup_attempt_at: Option<NaiveDateTime>,
@@ -106,6 +138,7 @@ pub struct DisposableAddress {
 impl DisposableAddress {
     fn from_row(row: &MySqlRow) -> Result<Self, sqlx::Error> {
         let cleaned_up: i8 = row.try_get("cleaned_up")?;
+        let mail_seen: i8 = row.try_get("mail_seen")?;
         let expired: i8 = row.try_get("expired")?;
         let cleanup_attempts: u32 = row.try_get::<u32, _>("cleanup_attempts")?;
         Ok(Self {
@@ -115,6 +148,7 @@ impl DisposableAddress {
             created_at: row.try_get("created_at")?,
             expires_at: row.try_get("expires_at")?,
             cleaned_up: cleaned_up != 0,
+            mail_seen: mail_seen != 0,
             cleanup_attempts,
             last_cleanup_attempt_at: row.try_get("last_cleanup_attempt_at")?,
             next_cleanup_attempt_at: row.try_get("next_cleanup_attempt_at")?,
@@ -126,7 +160,7 @@ impl DisposableAddress {
     }
 }
 
-const ADDRESS_COLUMNS: &str = "address, local_part, domain, created_at, expires_at, cleaned_up, \
+const ADDRESS_COLUMNS: &str = "address, local_part, domain, created_at, expires_at, cleaned_up, mail_seen, \
     cleanup_attempts, last_cleanup_attempt_at, next_cleanup_attempt_at, last_cleanup_error, \
     stalwart_account_id, deleted_at, (expires_at <= UTC_TIMESTAMP(6)) AS expired";
 
@@ -176,11 +210,20 @@ pub async fn insert_address(
         .ok_or(sqlx::Error::RowNotFound)
 }
 
+pub async fn mark_mail_seen(pool: &MySqlPool, address: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE disposable_addresses SET mail_seen = 1 WHERE address = ?")
+        .bind(address)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn due_for_cleanup(
     pool: &MySqlPool,
     limit: i64,
 ) -> Result<Vec<DisposableAddress>, sqlx::Error> {
-    // `cleaned_up = 0` plus the retry timestamp is the retry queue.
+    // Only active/expired rows are processed. Legacy tombstones are migrated separately
+    // after their residual blobs have been verified and purged.
     let sql = format!(
         "SELECT {ADDRESS_COLUMNS} FROM disposable_addresses \
          WHERE cleaned_up = 0 AND expires_at <= UTC_TIMESTAMP(6) \
@@ -191,26 +234,63 @@ pub async fn due_for_cleanup(
     rows.iter().map(DisposableAddress::from_row).collect()
 }
 
-pub async fn mark_cleaned(
+pub async fn insert_cleanup_blobs(
     pool: &MySqlPool,
     address: &str,
-    account_id: Option<&str>,
+    blobs: &[BlobRef],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE disposable_addresses SET \
-            cleaned_up = 1, \
-            deleted_at = UTC_TIMESTAMP(6), \
-            cleanup_attempts = cleanup_attempts + 1, \
-            last_cleanup_attempt_at = UTC_TIMESTAMP(6), \
-            next_cleanup_attempt_at = NULL, \
-            last_cleanup_error = NULL, \
-            stalwart_account_id = COALESCE(?, stalwart_account_id) \
-         WHERE address = ?",
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    for blob in blobs {
+        sqlx::query(
+            "INSERT INTO cleanup_blobs (address, blob_hash, shard) VALUES (?, ?, ?) \
+             ON DUPLICATE KEY UPDATE shard = VALUES(shard)",
+        )
+        .bind(address)
+        .bind(&blob.hash)
+        .bind(blob.shard)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn cleanup_blob_hashes(
+    pool: &MySqlPool,
+    address: &str,
+) -> Result<Vec<BlobRef>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT blob_hash, shard FROM cleanup_blobs WHERE address = ? ORDER BY blob_hash",
     )
-    .bind(account_id)
     .bind(address)
-    .execute(pool)
+    .fetch_all(pool)
     .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(BlobRef {
+                hash: row.try_get("blob_hash")?,
+                shard: row.try_get::<u8, _>("shard")?,
+            })
+        })
+        .collect()
+}
+
+/// Hard-delete all traces of a successfully cleaned address. The transaction ensures that
+/// a failure cannot leave an address row without its retry/blob metadata (or vice versa).
+pub async fn hard_delete_address(pool: &MySqlPool, address: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM cleanup_blobs WHERE address = ?")
+        .bind(address)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM disposable_addresses WHERE address = ?")
+        .bind(address)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -227,7 +307,7 @@ pub async fn mark_cleanup_failure(
             last_cleanup_attempt_at = UTC_TIMESTAMP(6), \
             next_cleanup_attempt_at = ?, \
             last_cleanup_error = ? \
-         WHERE address = ? AND cleaned_up = 0",
+         WHERE address = ?",
     )
     .bind(next_attempt_at)
     .bind(truncated)

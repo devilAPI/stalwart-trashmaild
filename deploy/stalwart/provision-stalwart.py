@@ -120,18 +120,41 @@ def main():
     ids["service_domain_id"] = service_domain_id
 
     # --- Role ---
+    # Stalwart v1 requires a account destroyer to hold every permission of the target
+    # account. Disposable accounts receive the default User role, so inherit that role
+    # in addition to the explicit cleanup/task/blob/queue permissions.
+    authentication = j.call([["x:Authentication/get", {"accountId": j.account_id, "ids": ["singleton"]}, "0"]])["list"][0]
+    default_user_roles = list((authentication.get("defaultUserRoleIds") or {}).keys())
+    if not default_user_roles:
+        raise SystemExit("Stalwart has no default User role; strict cleanup cannot be configured")
+    user_role_id = default_user_roles[0]
     role_tpl = json.load(open(os.path.join(HERE, "role-trashmail-service.json")))
+    role_tpl["roleIds"] = {user_role_id: True}
     role_id = None
+    existing_role = None
     for role in j.get_all("Role"):
         if role.get("description") == role_tpl["description"]:
             role_id = role["id"]
+            existing_role = role
             break
     if not role_id:
         role_id = j.call([["x:Role/set", {"accountId": j.account_id, "create": {"r": role_tpl}}, "0"]])["created"]["r"]["id"]
         print(f"created role {role_id}", file=sys.stderr)
     else:
-        print(f"role exists {role_id}", file=sys.stderr)
+        # Preserve permissions added by administrators while ensuring the strict cleanup
+        # permissions and the default User role are present.
+        merged = dict(existing_role or {})
+        merged["roleIds"] = dict((existing_role or {}).get("roleIds") or {})
+        merged["roleIds"][user_role_id] = True
+        merged["enabledPermissions"] = dict((existing_role or {}).get("enabledPermissions") or {})
+        merged["enabledPermissions"].update(role_tpl["enabledPermissions"])
+        j.call([["x:Role/set", {"accountId": j.account_id, "update": {role_id: {
+            "roleIds": merged["roleIds"],
+            "enabledPermissions": merged["enabledPermissions"],
+        }}}, "0"]])
+        print(f"updated role {role_id}", file=sys.stderr)
     ids["role_id"] = role_id
+    ids["user_role_id"] = user_role_id
 
     # --- Service account ---
     service_password = read(args.service_pass_file)

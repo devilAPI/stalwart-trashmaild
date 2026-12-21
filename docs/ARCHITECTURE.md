@@ -83,7 +83,8 @@ startup (`db::migrate` drops `uq_disposable_local_part` and adds
 
 ### Reading messages
 
-`GET /address/{address}` returns the current state (`active`, `expired`, `cleaned_up`).
+`GET /address/{address}` returns `active` or `expired` for known addresses. Successfully cleaned
+addresses are hard-deleted and therefore return `404`; no tombstone is retained.
 
 `GET /address/{address}/messages` and `GET /address/{address}/messages/{id}`:
 
@@ -148,15 +149,17 @@ The UI:
 | `address` | VARCHAR(320) PK | full lowercase address |
 | `local_part`, `domain` | VARCHAR | parts; `UNIQUE (domain, local_part)` |
 | `created_at`, `expires_at` | DATETIME(6) UTC | lifetime |
-| `cleaned_up` | TINYINT(1) | 1 after successful cleanup (tombstone) |
+| `cleaned_up` | TINYINT(1) | Legacy flag; new successful cleanups are hard-deleted instead of tombstoned |
+| `mail_seen` | TINYINT(1) | Conservative marker used to refuse deletion when provisioning metadata is uncertain |
 | `cleanup_attempts` | INT UNSIGNED | number of cleanup attempts |
 | `last_cleanup_attempt_at`, `next_cleanup_attempt_at` | DATETIME(6) | retry scheduling |
-| `last_cleanup_error` | VARCHAR(1024) | last error (truncated) |
-| `stalwart_account_id` | VARCHAR(255) | destroyed account id(s) |
-| `deleted_at` | DATETIME(6) | cleanup completion time |
+| `last_cleanup_error` | VARCHAR(1024) | last error (truncated; removed on success) |
+| `stalwart_account_id` | VARCHAR(255) | destroyed account id(s); removed on success |
+| `deleted_at` | DATETIME(6) | legacy cleanup timestamp; removed on success |
 
 Indexes: `(cleaned_up, expires_at, next_cleanup_attempt_at)` for due selection,
-`(expires_at)`.
+`(expires_at)`. The separate `cleanup_blobs` table stores `(address, blob_hash, shard)` while
+a cleanup is unfinished; those rows are deleted in the same transaction as the address.
 
 `directory_accounts`: `email` PK, `secret`, `description`, `type`, `active`, `source`,
 timestamps. `directory_aliases`: `alias` PK, `account_email`.
@@ -164,29 +167,44 @@ timestamps. `directory_aliases`: `alias` PK, `account_email`.
 ## Cleanup state machine
 
 ```
-               expires_at <= now
+                expires_at <= now
  [active] ──────────────────────────► [due: cleaned_up=0, next_attempt NULL/<=now]
-                                             │
-                       delete_account_if_exists (JMAP)
-                         │ success                         │ error
-                         ▼                                 ▼
-   verify: Account/query + Account/get matches none    attempts+1, last_error,
-                         │                              next_attempt = now + backoff
-                         ▼                              (5s, 10s, 20s, 40s, 80s, 160s, 300s)
-   UPDATE cleaned_up=1, deleted_at=now, account_id ...       │
-   [tombstone] ◄─────────────────────────────────────────────┘ (next tick >= next_attempt)
+                                              │
+                 capture all message/attachment BlobIds and queue blob references
+                                              │
+                         destroy Stalwart account (JMAP)
+                          │ success                         │ error
+                          ▼                                 ▼
+   verify account absence             attempts+1, last_error,
+                          │                              next_attempt = now + backoff
+                          ▼                              (5s, 10s, 20s, 40s, 80s, 160s, 300s)
+   schedule targeted purgeBlob tasks for affected shards       │
+                          │                              (next tick >= next_attempt)
+                          ▼
+   verify every payload absent with superuser Blob/get
+                          │
+                          ▼
+             hard-delete address + cleanup_blobs transactionally
 ```
 
 - **Due selection:** `cleaned_up = 0 AND expires_at <= UTC_TIMESTAMP(6) AND
   (next_cleanup_attempt_at IS NULL OR next_cleanup_attempt_at <= UTC_TIMESTAMP(6))`,
   ordered by `expires_at`, limited by `cleanup.batch_size`.
-- **Delete:** query accounts by local part, verify the exact `emailAddress`, call
-  `x:Account/set {destroy: [...]}`. If `notDestroyed` is non-empty, no ids were destroyed,
-  or any matching account remains afterwards, the run counts as failed and is retried.
-- **Idempotent:** if the account was deleted but the DB update failed, the next run finds
-  no matching account, treats that as success and marks the row cleaned.
-- **Tombstones** remain for audit; they are excluded from the SQL directory and the API
-  returns `410` for message routes and `state = cleaned_up` for the status route.
+- **Delete and purge:** query accounts by local part, verify the exact `emailAddress`, collect
+  all message/attachment BlobIds, and call `x:Account/set {destroy: [...]}`. If destruction or
+  account-absence verification fails, the run is retried.
+- **Physical purge:** schedule Stalwart's `StoreMaintenance`/`purgeBlob` task for each affected
+  hash shard and wait for task completion, then poll superuser `Blob/get` until every payload
+  is absent. A timeout or any remaining payload is a cleanup failure, not a successful deletion.
+- **Task completion:** wait for DestroyAccount tasks to finish before scheduling blob purges,
+  and wait for each purge task to finish before checking payload absence. This avoids
+  purging while Stalwart is still unlinking the account's blobs.
+- **Idempotent:** blob references are persisted before destruction. If the account was deleted
+  but a later step failed, the next run reuses those references and finishes verification.
+- **Hard deletion:** only after account absence and payload absence are verified are the
+  address and `cleanup_blobs` rows deleted transactionally. There are no new tombstones;
+  deleted addresses become unknown (404). Legacy tombstones require a separate reviewed
+  migration.
 - **Scheduling:** the task starts immediately at boot and then runs every
   `cleanup.interval_secs`. A failed row is not retried before `next_cleanup_attempt_at`.
 
@@ -212,6 +230,9 @@ access. `config.toml` is `0640 root:stalwart-trashmaild`; other generated secret
 - HTML mail is sanitized server-side and isolated in a sandboxed iframe with CSP.
 - The DB user for the SQL directory is `SELECT`-only. Disposable rows cannot log in
   (`queryLogin` only reads `directory_accounts`).
-- Service account permissions are minimal and scoped to account lookup/destroy,
-  impersonation and JMAP read operations.
+- Service account permissions cover account lookup/destroy, impersonation, JMAP reads,
+  targeted blob purge and queued-message cleanup; domain and tenant administration are not granted.
+- Application logs no longer contain addresses. Stalwart's own file logs, MariaDB binary logs,
+  backups and external caches are separate stores and need their own retention/deletion policy
+  for absolute untraceability; see `docs/TEST_PROTOCOL.md`.
 - Secrets are generated at install time, never committed.

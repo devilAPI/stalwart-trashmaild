@@ -1,3 +1,4 @@
+use crate::blob::{self, BlobRef};
 use crate::config::Config;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -5,7 +6,8 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
 const USING_MGMT: &[&str] = &["urn:ietf:params:jmap:core", "urn:stalwart:jmap"];
@@ -215,7 +217,7 @@ impl JmapClient {
     /// Find the Stalwart account(s) whose primary address matches `address` exactly.
     /// Account/query filters by local part; the exact address is verified via Account/get,
     /// so identical prefixes on different trashmail domains are handled correctly.
-    async fn matching_accounts(&self, address: &str) -> JmapResult<Vec<String>> {
+    pub async fn matching_account_ids(&self, address: &str) -> JmapResult<Vec<String>> {
         let Some((local_part, _)) = address.rsplit_once('@') else {
             return Ok(Vec::new());
         };
@@ -277,30 +279,27 @@ impl JmapClient {
     /// Resolve the JMAP account id for a disposable address. Returns None while no mail has
     /// ever been provisioned for it (Stalwart creates the local account on first delivery).
     pub async fn find_account_id(&self, address: &str) -> JmapResult<Option<String>> {
-        Ok(self.matching_accounts(address).await?.into_iter().next())
+        Ok(self.matching_account_ids(address).await?.into_iter().next())
     }
 
-    /// Delete the Stalwart account belonging to a disposable address, if it exists.
-    /// Returns the destroyed account id(s). Verified absent before returning success.
-    pub async fn delete_account_if_exists(&self, address: &str) -> JmapResult<Option<String>> {
-        let own = self.own_account_id().await?;
-        let to_destroy = self.matching_accounts(address).await?;
-        if to_destroy.is_empty() {
-            return Ok(None);
+    /// Destroy the supplied Stalwart accounts and return the destroyed ids.
+    pub async fn destroy_accounts(&self, account_ids: &[String]) -> JmapResult<Vec<String>> {
+        if account_ids.is_empty() {
+            return Ok(Vec::new());
         }
-
-        let set_responses = self
+        let own = self.own_account_id().await?;
+        let responses = self
             .call(
                 USING_MGMT,
                 json!([[
                     "x:Account/set",
-                    { "accountId": own, "destroy": to_destroy.clone() },
+                    { "accountId": own, "destroy": account_ids },
                     "s0"
                 ]]),
             )
             .await?;
-        let set_data = self.method_result(&set_responses[0], "x:Account/set")?;
-        if let Some(not_destroyed) = set_data.get("notDestroyed").and_then(|v| v.as_object()) {
+        let data = self.method_result(&responses[0], "x:Account/set")?;
+        if let Some(not_destroyed) = data.get("notDestroyed").and_then(|v| v.as_object()) {
             if !not_destroyed.is_empty() {
                 return Err(JmapError::Protocol(format!(
                     "x:Account/set notDestroyed: {}",
@@ -310,11 +309,12 @@ impl JmapClient {
                 )));
             }
         }
-        let destroyed: Vec<String> = set_data
+        let destroyed: Vec<String> = data
             .get("destroyed")
             .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
+            .map(|items| {
+                items
+                    .iter()
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect()
             })
@@ -324,21 +324,426 @@ impl JmapClient {
                 "x:Account/set destroy returned no destroyed ids".to_string(),
             ));
         }
-
-        // Guarantee: the account (and with it mailboxes, messages and attachments) must be
-        // gone before the database row is marked as cleaned up.
-        let remaining = self.matching_accounts(address).await?;
-        if !remaining.is_empty() {
-            return Err(JmapError::Protocol(format!(
-                "account(s) still present after destroy: {}",
-                remaining.join(",")
-            )));
-        }
-
-        Ok(Some(destroyed.join(",")))
+        Ok(destroyed)
     }
 
-    /// List the newest messages of the account that belongs to a disposable address.
+    /// Collect every message blob reference in an account before it is destroyed.
+    /// Pagination is explicit so a large mailbox cannot be silently truncated.
+    pub async fn collect_blob_refs(&self, account_id: &str) -> JmapResult<Vec<BlobRef>> {
+        const PAGE_SIZE: usize = 100;
+        let mut offset = 0usize;
+        let mut email_ids = BTreeSet::new();
+        let mut blob_ids = BTreeSet::new();
+
+        loop {
+            let query = self
+                .call(
+                    USING_MAIL,
+                    json!([[
+                        "Email/query",
+                        {
+                            "accountId": account_id,
+                            "position": offset,
+                            "limit": PAGE_SIZE,
+                            "calculateTotal": true,
+                            "sort": [{ "property": "receivedAt", "isAscending": false }]
+                        },
+                        "q0"
+                    ]]),
+                )
+                .await?;
+            let data = self.method_result(&query[0], "Email/query")?;
+            let ids: Vec<String> = data
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.is_empty() {
+                break;
+            }
+            let new_ids: Vec<String> = ids
+                .iter()
+                .filter(|id| !email_ids.contains(*id))
+                .cloned()
+                .collect();
+            if new_ids.is_empty() {
+                return Err(JmapError::Protocol(
+                    "Email/query pagination did not advance".to_string(),
+                ));
+            }
+            for id in &new_ids {
+                email_ids.insert(id.clone());
+            }
+
+            let get = self
+                .call(
+                    USING_MAIL,
+                    json!([[
+                        "Email/get",
+                        {
+                            "accountId": account_id,
+                            "ids": new_ids,
+                            "properties": [
+                                "id", "textBody", "htmlBody", "attachments", "bodyStructure"
+                            ],
+                            "bodyProperties": ["partId", "blobId", "size", "name", "type"]
+                        },
+                        "g0"
+                    ]]),
+                )
+                .await?;
+            let get_data = self.method_result(&get[0], "Email/get")?;
+            for email in get_data
+                .get("list")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                blob::collect_blob_ids(&email, &mut blob_ids);
+            }
+
+            offset += ids.len();
+            let total = data.get("total").and_then(|v| v.as_u64()).map(|v| v as usize);
+            if ids.len() < PAGE_SIZE && total.map_or(true, |total| offset >= total) {
+                break;
+            }
+            if total.is_some_and(|total| offset >= total) {
+                break;
+            }
+        }
+
+        let mut refs = BTreeMap::new();
+        for blob_id in blob_ids {
+            let reference = blob::blob_ref(&blob_id)
+                .map_err(|err| JmapError::Protocol(format!("invalid BlobId: {err}")))?;
+            refs.entry(reference.hash.clone()).or_insert(reference);
+        }
+        Ok(refs.into_values().collect())
+    }
+
+    /// Schedule Stalwart's supported blob maintenance for one hash shard.
+    pub async fn schedule_blob_purge(&self, shard: u8) -> JmapResult<String> {
+        let own = self.own_account_id().await?;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let client_id = format!("purge-{shard}-{nonce}");
+        let task = json!({
+            "@type": "StoreMaintenance",
+            "maintenanceType": "purgeBlob",
+            "shardIndex": shard as u64
+        });
+        let responses = self
+            .call(
+                USING_MGMT,
+                json!([[
+                    "x:Task/set",
+                    { "accountId": own, "create": { &client_id: task } },
+                    "t0"
+                ]]),
+            )
+            .await?;
+        let data = self.method_result(&responses[0], "x:Task/set")?;
+        if let Some(not_created) = data.get("notCreated").and_then(|v| v.as_object()) {
+            if !not_created.is_empty() {
+                return Err(JmapError::Protocol(format!(
+                    "x:Task/set notCreated: {}",
+                    truncate_for_error(
+                        &serde_json::to_string(not_created).unwrap_or_default()
+                    )
+                )));
+            }
+        }
+        data.get("created")
+            .and_then(|v| v.get(&client_id))
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| JmapError::Protocol("purge task was not created".to_string()))
+    }
+
+    /// Check payload existence independently of account/document links.
+    pub async fn blob_exists(&self, hash_hex: &str) -> JmapResult<bool> {
+        let own = self.own_account_id().await?;
+        let blob_id = blob::superuser_blob_id(hash_hex)
+            .map_err(|err| JmapError::Protocol(format!("invalid blob hash: {err}")))?;
+        let responses = self
+            .call(
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:blob"],
+                json!([[
+                    "Blob/get",
+                    { "accountId": own, "ids": [blob_id], "properties": ["id", "size"] },
+                    "b0"
+                ]]),
+            )
+            .await?;
+        let data = self.method_result(&responses[0], "Blob/get")?;
+        if data
+            .get("list")
+            .and_then(|v| v.as_array())
+            .is_some_and(|items| !items.is_empty())
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Return true while a task is pending/retrying/stalled, false when it completed and was
+    /// removed, and an error when it failed.
+    pub async fn task_is_pending(&self, task_id: &str) -> JmapResult<bool> {
+        let own = self.own_account_id().await?;
+        let responses = self
+            .call(
+                USING_MGMT,
+                json!([["x:Task/get", { "accountId": own, "ids": [task_id] }, "g0"]]),
+            )
+            .await?;
+        let data = self.method_result(&responses[0], "x:Task/get")?;
+        if data
+            .get("notFound")
+            .and_then(|v| v.as_array())
+            .is_some_and(|items| items.iter().any(|v| v.as_str() == Some(task_id)))
+        {
+            return Ok(false);
+        }
+        let task = data
+            .get("list")
+            .and_then(|v| v.as_array())
+            .and_then(|items| items.first())
+            .ok_or_else(|| JmapError::Protocol("task response did not contain the task".to_string()))?;
+        let status = task
+            .get("status")
+            .and_then(|value| value.get("@type"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("Pending");
+        match status {
+            "Failed" => Err(JmapError::Protocol(format!(
+                "task {task_id} failed: {}",
+                task.get("status")
+                    .and_then(|value| value.get("failureReason"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown reason")
+            ))),
+            "Pending" | "Retry" | "Stalled" => Ok(true),
+            other => Err(JmapError::Protocol(format!("unknown task status {other}"))),
+        }
+    }
+
+    /// Check whether any DestroyAccount task for the supplied accounts is still pending.
+    pub async fn pending_destroy_tasks(&self, account_ids: &[String]) -> JmapResult<bool> {
+        let own = self.own_account_id().await?;
+        let mut targets = BTreeSet::new();
+        for id in account_ids {
+            targets.insert(
+                blob::decode_id(id)
+                    .map_err(|err| JmapError::Protocol(format!("invalid account id: {err}")))?,
+            );
+        }
+        let query = self
+            .call(
+                USING_MGMT,
+                json!([[
+                    "x:Task/query",
+                    {
+                        "accountId": own,
+                        "filter": { "@type": "DestroyAccount" },
+                        "limit": 1000
+                    },
+                    "q0"
+                ]]),
+            )
+            .await?;
+        let data = self.method_result(&query[0], "x:Task/query")?;
+        let ids: Vec<String> = data
+            .get("ids")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        if ids.len() >= 1000 {
+            return Err(JmapError::Protocol(
+                "too many DestroyAccount tasks to verify safely".to_string(),
+            ));
+        }
+        let get = self
+            .call(
+                USING_MGMT,
+                json!([["x:Task/get", { "accountId": own, "ids": ids }, "g0"]]),
+            )
+            .await?;
+        let get_data = self.method_result(&get[0], "x:Task/get")?;
+        for task in get_data
+            .get("list")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let task_account = task
+                .get("accountId")
+                .and_then(task_account_id)
+                .ok_or_else(|| JmapError::Protocol("task has no readable accountId".to_string()))?;
+            if !targets.contains(&task_account) {
+                continue;
+            }
+            let status = task
+                .get("status")
+                .and_then(|value| value.get("@type"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("Pending");
+            if status == "Failed" {
+                return Err(JmapError::Protocol("DestroyAccount task failed".to_string()));
+            }
+            if matches!(status, "Pending" | "Retry" | "Stalled") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Find queued messages that have the supplied recipient. The recipient map is checked
+    /// again by the caller before anything is changed.
+    pub async fn queued_messages_for_address(&self, address: &str) -> JmapResult<Vec<Value>> {
+        const PAGE_SIZE: usize = 1000;
+        let own = self.own_account_id().await?;
+        let mut offset = 0usize;
+        let mut seen = BTreeSet::new();
+        let mut messages = Vec::new();
+        loop {
+            let query = self
+                .call(
+                    USING_MGMT,
+                    json!([[
+                        "x:QueuedMessage/query",
+                        {
+                            "accountId": own,
+                            "filter": { "to": address },
+                            "position": offset,
+                            "limit": PAGE_SIZE
+                        },
+                        "q0"
+                    ]]),
+                )
+                .await?;
+            let data = self.method_result(&query[0], "x:QueuedMessage/query")?;
+            let ids: Vec<String> = data
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.is_empty() {
+                break;
+            }
+            let new_ids: Vec<String> = ids
+                .iter()
+                .filter(|id| !seen.contains(*id))
+                .cloned()
+                .collect();
+            if new_ids.is_empty() {
+                return Err(JmapError::Protocol(
+                    "QueuedMessage/query pagination did not advance".to_string(),
+                ));
+            }
+            for id in &new_ids {
+                seen.insert(id.clone());
+            }
+            let get = self
+                .call(
+                    USING_MGMT,
+                    json!([[
+                        "x:QueuedMessage/get",
+                        { "accountId": own, "ids": new_ids },
+                        "g0"
+                    ]]),
+                )
+                .await?;
+            let get_data = self.method_result(&get[0], "x:QueuedMessage/get")?;
+            messages.extend(
+                get_data
+                    .get("list")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            offset += ids.len();
+            if ids.len() < PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(messages)
+    }
+
+    /// Remove selected recipients from a queued message while preserving all other recipients.
+    pub async fn update_queued_recipients(&self, id: &str, recipients: Value) -> JmapResult<()> {
+        let own = self.own_account_id().await?;
+        let mut update = serde_json::Map::new();
+        update.insert(id.to_string(), json!({ "recipients": recipients }));
+        let responses = self
+            .call(
+                USING_MGMT,
+                json!([[
+                    "x:QueuedMessage/set",
+                    { "accountId": own, "update": Value::Object(update) },
+                    "u0"
+                ]]),
+            )
+            .await?;
+        let data = self.method_result(&responses[0], "x:QueuedMessage/set")?;
+        if data
+            .get("notUpdated")
+            .and_then(|v| v.as_object())
+            .is_some_and(|items| !items.is_empty())
+        {
+            return Err(JmapError::Protocol(
+                "could not update queued message recipients".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn destroy_queued_message(&self, id: &str) -> JmapResult<()> {
+        let own = self.own_account_id().await?;
+        let responses = self
+            .call(
+                USING_MGMT,
+                json!([[
+                    "x:QueuedMessage/set",
+                    { "accountId": own, "destroy": [id] },
+                    "d0"
+                ]]),
+            )
+            .await?;
+        let data = self.method_result(&responses[0], "x:QueuedMessage/set")?;
+        if data
+            .get("notDestroyed")
+            .and_then(|v| v.as_object())
+            .is_some_and(|items| !items.is_empty())
+        {
+            return Err(JmapError::Protocol(
+                "could not destroy queued message".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// List newest messages for the web UI.
     pub async fn list_messages(&self, address: &str) -> JmapResult<MailListing> {
         let Some(account_id) = self.find_account_id(address).await? else {
             return Ok(MailListing {
@@ -585,6 +990,17 @@ fn sanitize_html(raw: &str) -> String {
         "video", "audio", "source", "svg", "math",
     ]);
     builder.clean(raw).to_string()
+}
+
+fn task_account_id(value: &Value) -> Option<u64> {
+    match value {
+        Value::String(id) => blob::decode_id(id).ok(),
+        Value::Number(number) => number.as_u64(),
+        Value::Object(object) => object
+            .get("id")
+            .and_then(task_account_id),
+        _ => None,
+    }
 }
 
 fn truncate_for_error(s: &str) -> String {

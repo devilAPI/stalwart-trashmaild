@@ -1,3 +1,4 @@
+mod blob;
 mod cleanup;
 mod config;
 mod db;

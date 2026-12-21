@@ -530,6 +530,7 @@ interval_secs = 60
 batch_size = 50
 retry_base_secs = 5
 retry_max_secs = 300
+purge_timeout_secs = 60
 """
 
 

@@ -63,3 +63,6 @@ batch_size = 50
 # base, 2*base, 4*base, ... capped at max.
 retry_base_secs = 5
 retry_max_secs = 300
+# Maximum time to wait for targeted blob purges and payload-absence verification.
+# If verification fails, the address and blob metadata are retained for retry.
+purge_timeout_secs = 60

@@ -158,7 +158,7 @@ pub async fn generate_address(
         let address = format!("{local_part}@{domain}");
         return match db::insert_address(&state.pool, &address, &local_part, &domain, ttl_minutes).await {
             Ok(row) => {
-                info!(address = %row.address, ttl_minutes, custom_prefix = true, "generated disposable address");
+                info!(ttl_minutes, custom_prefix = true, "generated disposable address");
                 Ok((StatusCode::CREATED, Json(address_response(&row))).into_response())
             }
             Err(err) if is_unique_violation(&err) => Err(AppError::conflict(
@@ -170,7 +170,6 @@ pub async fn generate_address(
     }
 
     // --- Random prefix: 16 characters from [a-z0-9] => 36^16 (~2^82.7) possibilities ---
-    let mut last_err = None;
     for _ in 0..6 {
         let local_part = Alphanumeric
             .sample_string(&mut rand::thread_rng(), RANDOM_LOCAL_LEN)
@@ -178,17 +177,16 @@ pub async fn generate_address(
         let address = format!("{local_part}@{domain}");
         match db::insert_address(&state.pool, &address, &local_part, &domain, ttl_minutes).await {
             Ok(row) => {
-                info!(address = %row.address, ttl_minutes, custom_prefix = false, "generated disposable address");
+                info!(ttl_minutes, custom_prefix = false, "generated disposable address");
                 return Ok((StatusCode::CREATED, Json(address_response(&row))).into_response());
             }
             Err(err) if is_unique_violation(&err) => {
-                last_err = Some(err);
                 continue;
             }
             Err(err) => return Err(err.into()),
         }
     }
-    error!(error = ?last_err, "could not generate unique local part after retries");
+    error!("could not generate unique local part after retries");
     Err(AppError::internal("could not generate a unique address"))
 }
 
@@ -319,7 +317,7 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
     }
 }
 
-fn jmap_error(operation: &str, address: &str, err: JmapError) -> AppError {
-    error!(operation, address, error = %err, "Stalwart JMAP call failed");
+fn jmap_error(operation: &str, _address: &str, _err: JmapError) -> AppError {
+    error!(operation, "Stalwart JMAP call failed");
     AppError::bad_gateway("mail backend is currently unavailable")
 }
