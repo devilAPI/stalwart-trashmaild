@@ -84,6 +84,20 @@ More installation details and a manual walkthrough: [`docs/INSTALL.md`](docs/INS
 Detailed design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
 [`docs/STALWART.md`](docs/STALWART.md).
 
+## Runtime sizing
+
+The reference LXC runtime profile is **128 MB RAM, 1 CPU core and 256 MB swap**. The Rust
+service uses only a small amount of memory at idle and during normal cleanup, so this is a
+practical minimum for continuous operation. Compilation and dependency builds can require
+considerably more RAM and CPU; temporarily raise the LXC resources for builds if needed.
+
+Apply a profile on the Proxmox host with:
+
+```bash
+pct set <ctid> --memory 128 --cores 1 --swap 256
+pct reboot <ctid>
+```
+
 ## Configuration
 
 The service is configured by a single TOML file, `/etc/stalwart-trashmaild/config.toml`
